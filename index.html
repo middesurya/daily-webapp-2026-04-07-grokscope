@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>GrokScope — Watch a Neural Net Grok, Live in Your Browser</title>
+<meta name="description" content="GrokScope: live in-browser visualization of the grokking phenomenon. Train a tiny transformer on modular arithmetic and watch delayed generalization emerge in real time." />
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg:#0a0b14; --panel:#131628; --ink:#e6e9f5; --dim:#8b90ad;
+    --accent:#7c5cff; --ok:#32e6a6; --warn:#ffb547; --bad:#ff5c8a; --grid:#1f2340;
+  }
+  * { box-sizing:border-box; }
+  html,body { margin:0; padding:0; background:var(--bg); color:var(--ink);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Inter", sans-serif; }
+  header { padding:28px 32px 8px; }
+  h1 { margin:0; font-size:28px; letter-spacing:-0.02em; }
+  h1 span { background: linear-gradient(90deg,#7c5cff,#32e6a6); -webkit-background-clip:text; color:transparent; }
+  .sub { color:var(--dim); margin-top:6px; font-size:14px; max-width:820px; line-height:1.55; }
+  main { display:grid; grid-template-columns: 320px 1fr; gap:20px; padding:20px 32px 40px; }
+  @media (max-width:960px){ main{grid-template-columns:1fr;} }
+  .panel { background:var(--panel); border:1px solid #1d2240; border-radius:14px; padding:18px; }
+  .panel h3 { margin:0 0 12px; font-size:13px; letter-spacing:0.08em; text-transform:uppercase; color:var(--dim); }
+  label { display:block; font-size:12px; color:var(--dim); margin:10px 0 4px; }
+  input[type=range]{ width:100%; accent-color:var(--accent); }
+  input[type=number], select { width:100%; background:#0e1126; color:var(--ink); border:1px solid #262a4a; border-radius:8px; padding:8px 10px; font-size:13px; }
+  .row { display:flex; gap:8px; align-items:center; justify-content:space-between; font-size:13px; }
+  button { background:var(--accent); color:white; border:0; border-radius:10px; padding:10px 14px; font-weight:600; cursor:pointer; width:100%; margin-top:10px; font-size:14px; }
+  button.ghost { background:#1a1f3d; color:var(--ink); }
+  button:disabled{ opacity:0.5; cursor:not-allowed; }
+  .stats { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:14px; }
+  .stat { background:#0e1126; border-radius:10px; padding:10px 12px; }
+  .stat .k { font-size:11px; color:var(--dim); text-transform:uppercase; letter-spacing:0.06em; }
+  .stat .v { font-size:18px; font-weight:700; margin-top:2px; font-variant-numeric: tabular-nums; }
+  .charts { display:grid; grid-template-rows: 1fr 1fr; gap:20px; min-height:640px; }
+  .card { background:var(--panel); border:1px solid #1d2240; border-radius:14px; padding:16px; position:relative; }
+  .card h3 { margin:0 0 8px; font-size:13px; color:var(--dim); letter-spacing:0.08em; text-transform:uppercase; }
+  #loss { height:260px; }
+  #emb { width:100%; height:340px; display:block; }
+  .badge { display:inline-block; background:#1a1f3d; color:var(--dim); padding:3px 8px; border-radius:999px; font-size:11px; margin-right:6px; }
+  .legend { font-size:11px; color:var(--dim); margin-top:6px; }
+  footer { padding:20px 32px 40px; color:var(--dim); font-size:12px; text-align:center; }
+  a { color:var(--accent); text-decoration:none; }
+  .phase { position:absolute; top:14px; right:16px; font-size:11px; padding:4px 10px; border-radius:999px; background:#1a1f3d; color:var(--dim); }
+  .phase.memorize { color:var(--warn); }
+  .phase.transition { color:var(--accent); }
+  .phase.grokked { color:var(--ok); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Grok<span>Scope</span></h1>
+  <div class="sub">
+    Watch a tiny neural network <b>grok</b> modular arithmetic in your browser — live.
+    Train a 2-layer MLP on <code>(a + b) mod p</code>, observe training loss crash first while validation
+    loss lingers, and see generalization emerge hundreds of steps later as the learned embeddings self-organize
+    into a perfect circle. A hands-on window into one of the weirdest phenomena in deep learning
+    (<a href="https://arxiv.org/abs/2201.02177" target="_blank" rel="noopener">Power et al. 2022</a>).
+    <div style="margin-top:8px;">
+      <span class="badge">100% client-side</span>
+      <span class="badge">TensorFlow.js</span>
+      <span class="badge">no server, no tracking</span>
+    </div>
+  </div>
+</header>
+<main>
+  <section class="panel">
+    <h3>Experiment</h3>
+
+    <label>Operation</label>
+    <select id="op">
+      <option value="add">(a + b) mod p</option>
+      <option value="sub">(a − b) mod p</option>
+      <option value="mul">(a · b) mod p</option>
+    </select>
+
+    <label>Modulus p <span id="pLbl" style="color:var(--ink)">29</span></label>
+    <input type="range" id="p" min="11" max="53" step="2" value="29" />
+
+    <label>Train fraction <span id="frLbl" style="color:var(--ink)">0.35</span></label>
+    <input type="range" id="fr" min="0.2" max="0.7" step="0.05" value="0.35" />
+
+    <label>Hidden size <span id="hLbl" style="color:var(--ink)">128</span></label>
+    <input type="range" id="h" min="32" max="256" step="32" value="128" />
+
+    <label>Weight decay <span id="wdLbl" style="color:var(--ink)">1.0</span></label>
+    <input type="range" id="wd" min="0" max="3" step="0.1" value="1.0" />
+
+    <label>Learning rate <span id="lrLbl" style="color:var(--ink)">0.005</span></label>
+    <input type="range" id="lr" min="0.0005" max="0.02" step="0.0005" value="0.005" />
+
+    <label>Steps per frame <span id="spfLbl" style="color:var(--ink)">3</span></label>
+    <input type="range" id="spf" min="1" max="10" step="1" value="3" />
+
+    <button id="start">▶ Start Training</button>
+    <button id="reset" class="ghost">↺ Reset</button>
+
+    <div class="stats">
+      <div class="stat"><div class="k">Step</div><div class="v" id="step">0</div></div>
+      <div class="stat"><div class="k">Train Acc</div><div class="v" id="tacc">—</div></div>
+      <div class="stat"><div class="k">Train Loss</div><div class="v" id="tl">—</div></div>
+      <div class="stat"><div class="k">Val Acc</div><div class="v" id="vacc">—</div></div>
+    </div>
+    <div class="legend" style="margin-top:10px;line-height:1.5">
+      <b>Tip:</b> Modular addition with high weight decay and a small train split reliably groks.
+      Try <code>p=29</code>, <code>wd=1.0</code>, <code>fr=0.35</code>.
+    </div>
+  </section>
+
+  <section class="charts">
+    <div class="card">
+      <h3>Loss &amp; Accuracy</h3>
+      <div class="phase" id="phase">idle</div>
+      <canvas id="loss"></canvas>
+    </div>
+    <div class="card">
+      <h3>Learned Token Embeddings (PCA → 2D)</h3>
+      <canvas id="emb"></canvas>
+      <div class="legend">Each dot is the learned embedding of an integer 0…p−1.
+      When the model groks modular addition, the dots wrap into a circle — Fourier features in action.</div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  Built autonomously with Claude Code · <a href="https://github.com/middesurya">github.com/middesurya</a>
+  · Inspired by Power et al. 2022 and Nanda et al. 2023 (<i>Progress Measures for Grokking</i>).
+</footer>
+
+<script>
+/* ================= GrokScope ================= */
+const $ = (id) => document.getElementById(id);
+const state = { running:false, step:0, lossHistory:[], model:null, data:null, opt:null, rafId:null };
+
+// ---- tf setup ----
+tf.setBackend('cpu'); // deterministic & fine for this tiny model; webgl has issues on some machines
+
+// ---- config from UI ----
+function cfg() {
+  return {
+    op: $('op').value,
+    p: parseInt($('p').value),
+    frac: parseFloat($('fr').value),
+    hidden: parseInt($('h').value),
+    wd: parseFloat($('wd').value),
+    lr: parseFloat($('lr').value),
+    spf: parseInt($('spf').value),
+  };
+}
+['p','fr','h','wd','lr','spf'].forEach(id => {
+  const el = $(id); const lbl = $(id+'Lbl');
+  el.addEventListener('input', () => lbl.textContent = el.value);
+});
+
+// ---- dataset: all (a,b) pairs, train/val split ----
+function buildData(c) {
+  const p = c.p;
+  const xs = [], ys = [];
+  for (let a=0; a<p; a++) for (let b=0; b<p; b++) {
+    let y;
+    if (c.op==='add') y = (a+b)%p;
+    else if (c.op==='sub') y = ((a-b)%p+p)%p;
+    else y = (a*b)%p;
+    xs.push([a,b]); ys.push(y);
+  }
+  // deterministic shuffle
+  const idx = xs.map((_,i)=>i);
+  let seed = 1337;
+  const rand = () => { seed = (seed*9301+49297)%233280; return seed/233280; };
+  for (let i=idx.length-1;i>0;i--){ const j=Math.floor(rand()*(i+1)); [idx[i],idx[j]]=[idx[j],idx[i]]; }
+  const nTrain = Math.floor(idx.length * c.frac);
+  const trainIdx = idx.slice(0,nTrain), valIdx = idx.slice(nTrain);
+  const gather = (ids) => ({
+    a: tf.tensor1d(ids.map(i=>xs[i][0]),'int32'),
+    b: tf.tensor1d(ids.map(i=>xs[i][1]),'int32'),
+    y: tf.tensor1d(ids.map(i=>ys[i]),'int32'),
+  });
+  return { train: gather(trainIdx), val: gather(valIdx), p };
+}
+
+// ---- model: embed(a) + embed(b) -> MLP -> logits over p ----
+function buildModel(c) {
+  const p = c.p;
+  const embDim = 32;
+  const emb = tf.layers.embedding({inputDim:p, outputDim:embDim, name:'tok_emb',
+    embeddingsInitializer: tf.initializers.randomNormal({mean:0,stddev:0.3})});
+  // shared embedding applied twice
+  const inA = tf.input({shape:[1],dtype:'int32'});
+  const inB = tf.input({shape:[1],dtype:'int32'});
+  const ea = tf.layers.flatten().apply(emb.apply(inA));
+  const eb = tf.layers.flatten().apply(emb.apply(inB));
+  const concat = tf.layers.concatenate().apply([ea,eb]);
+  const h1 = tf.layers.dense({units:c.hidden, activation:'relu',
+    kernelInitializer:'glorotNormal'}).apply(concat);
+  const h2 = tf.layers.dense({units:c.hidden, activation:'relu',
+    kernelInitializer:'glorotNormal'}).apply(h1);
+  const logits = tf.layers.dense({units:p, activation:'linear',
+    kernelInitializer:'glorotNormal', name:'out'}).apply(h2);
+  const model = tf.model({inputs:[inA,inB], outputs:logits});
+  return model;
+}
+
+// ---- training step with AdamW-ish (Adam + decoupled weight decay) ----
+function makeLossFn(model, c) {
+  return () => tf.tidy(() => {
+    const logits = model.apply([state.data.train.a.reshape([-1,1]), state.data.train.b.reshape([-1,1])]);
+    const oneHot = tf.oneHot(state.data.train.y, c.p);
+    const ce = tf.losses.softmaxCrossEntropy(oneHot, logits);
+    return ce;
+  });
+}
+
+function evalSplit(split, c) {
+  return tf.tidy(() => {
+    const logits = state.model.apply([split.a.reshape([-1,1]), split.b.reshape([-1,1])]);
+    const oneHot = tf.oneHot(split.y, c.p);
+    const loss = tf.losses.softmaxCrossEntropy(oneHot, logits).dataSync()[0];
+    const preds = logits.argMax(-1);
+    const acc = preds.equal(split.y).mean().dataSync()[0];
+    return {loss, acc};
+  });
+}
+
+function applyWeightDecay(c) {
+  // decoupled WD: w <- w * (1 - lr * wd) on dense kernels only
+  const factor = 1 - c.lr * c.wd;
+  if (factor >= 1) return;
+  tf.tidy(() => {
+    state.model.layers.forEach(layer => {
+      if (layer.getClassName() === 'Dense') {
+        const w = layer.getWeights();
+        if (w.length >= 1) {
+          const newK = w[0].mul(factor);
+          const newW = [newK, ...w.slice(1)];
+          layer.setWeights(newW);
+          newK.dispose();
+        }
+      }
+    });
+  });
+}
+
+// ---- charts ----
+let lossChart, embCtx;
+function initLossChart() {
+  const ctx = $('loss').getContext('2d');
+  if (lossChart) lossChart.destroy();
+  lossChart = new Chart(ctx, {
+    type:'line',
+    data:{ labels:[], datasets:[
+      {label:'train loss', data:[], borderColor:'#7c5cff', backgroundColor:'transparent', pointRadius:0, tension:0.2, borderWidth:2},
+      {label:'val loss',   data:[], borderColor:'#ff5c8a', backgroundColor:'transparent', pointRadius:0, tension:0.2, borderWidth:2},
+      {label:'train acc',  data:[], borderColor:'#32e6a6', backgroundColor:'transparent', pointRadius:0, tension:0.2, borderWidth:1.5, borderDash:[4,4], yAxisID:'y1'},
+      {label:'val acc',    data:[], borderColor:'#ffb547', backgroundColor:'transparent', pointRadius:0, tension:0.2, borderWidth:1.5, borderDash:[4,4], yAxisID:'y1'},
+    ]},
+    options:{
+      animation:false, responsive:true, maintainAspectRatio:false,
+      scales:{
+        x:{ type:'logarithmic', title:{display:true,text:'step (log)', color:'#8b90ad'},
+            ticks:{color:'#8b90ad'}, grid:{color:'#1f2340'}},
+        y:{ type:'logarithmic', title:{display:true,text:'loss (log)', color:'#8b90ad'},
+            ticks:{color:'#8b90ad'}, grid:{color:'#1f2340'}},
+        y1:{ position:'right', min:0, max:1, title:{display:true,text:'accuracy', color:'#8b90ad'},
+            ticks:{color:'#8b90ad'}, grid:{display:false}},
+      },
+      plugins:{ legend:{ labels:{ color:'#e6e9f5', boxWidth:12 } } },
+    }
+  });
+}
+
+function drawEmbedding(c) {
+  const canvas = $('emb');
+  const ctx = canvas.getContext('2d');
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth, H = canvas.clientHeight;
+  canvas.width = W*dpr; canvas.height = H*dpr;
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,W,H);
+
+  // grid
+  ctx.strokeStyle = '#1f2340'; ctx.lineWidth = 1;
+  for (let i=0;i<=10;i++){
+    const x = (W/10)*i, y = (H/10)*i;
+    ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke();
+  }
+
+  const emb = state.model.getLayer('tok_emb').getWeights()[0].arraySync(); // [p, d]
+  const p = c.p;
+  // PCA via power iteration on centered cov
+  const d = emb[0].length;
+  const mean = new Array(d).fill(0);
+  for (let i=0;i<p;i++) for (let j=0;j<d;j++) mean[j]+=emb[i][j];
+  for (let j=0;j<d;j++) mean[j]/=p;
+  const X = emb.map(row => row.map((v,j)=>v-mean[j]));
+  // cov = X^T X / p  (d x d) but we just need top-2 eigenvectors via power iter in d-space
+  function matvec(v) {
+    // (X^T X) v = X^T (X v)
+    const Xv = new Array(p).fill(0);
+    for (let i=0;i<p;i++){ let s=0; for (let j=0;j<d;j++) s+=X[i][j]*v[j]; Xv[i]=s; }
+    const out = new Array(d).fill(0);
+    for (let j=0;j<d;j++){ let s=0; for (let i=0;i<p;i++) s+=X[i][j]*Xv[i]; out[j]=s; }
+    return out;
+  }
+  function norm(v){ let s=0; for (const x of v) s+=x*x; return Math.sqrt(s)||1; }
+  function normalize(v){ const n=norm(v); return v.map(x=>x/n); }
+  function sub(v,u,k){ return v.map((x,i)=>x - k*u[i]); }
+  let v1 = normalize(new Array(d).fill(0).map(()=>Math.random()-0.5));
+  for (let k=0;k<25;k++) v1 = normalize(matvec(v1));
+  let v2 = normalize(new Array(d).fill(0).map(()=>Math.random()-0.5));
+  for (let k=0;k<25;k++) {
+    let mv = matvec(v2);
+    let dot = 0; for (let j=0;j<d;j++) dot += mv[j]*v1[j];
+    mv = sub(mv, v1, dot);
+    v2 = normalize(mv);
+  }
+  // project
+  const pts = X.map(row => {
+    let a=0,b=0; for (let j=0;j<d;j++){ a+=row[j]*v1[j]; b+=row[j]*v2[j]; }
+    return [a,b];
+  });
+  // scale to canvas
+  let minx=Infinity,maxx=-Infinity,miny=Infinity,maxy=-Infinity;
+  for (const [x,y] of pts){ if(x<minx)minx=x; if(x>maxx)maxx=x; if(y<miny)miny=y; if(y>maxy)maxy=y; }
+  const pad = 40;
+  const sx = (W-2*pad)/((maxx-minx)||1);
+  const sy = (H-2*pad)/((maxy-miny)||1);
+  const s = Math.min(sx,sy);
+  const cx = W/2 - s*(minx+maxx)/2;
+  const cy = H/2 - s*(miny+maxy)/2;
+
+  // draw connecting polyline in index order (reveals circle when grokked)
+  ctx.strokeStyle = 'rgba(124,92,255,0.25)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let i=0;i<=p;i++){
+    const [x,y] = pts[i%p];
+    const px = cx + s*x, py = cy + s*y;
+    if (i===0) ctx.moveTo(px,py); else ctx.lineTo(px,py);
+  }
+  ctx.stroke();
+
+  // dots colored by index (hue wheel)
+  for (let i=0;i<p;i++){
+    const [x,y] = pts[i];
+    const px = cx + s*x, py = cy + s*y;
+    ctx.fillStyle = `hsl(${(i/p)*360}, 80%, 62%)`;
+    ctx.beginPath(); ctx.arc(px,py,6,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#0a0b14';
+    ctx.font = '10px ui-sans-serif,system-ui';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(i, px, py);
+  }
+}
+
+function phaseLabel(trAcc, vaAcc) {
+  if (trAcc > 0.95 && vaAcc < 0.4) return {label:'memorizing', cls:'memorize'};
+  if (trAcc > 0.95 && vaAcc >= 0.4 && vaAcc < 0.9) return {label:'transitioning', cls:'transition'};
+  if (vaAcc >= 0.95) return {label:'grokked ✓', cls:'grokked'};
+  return {label:'training', cls:''};
+}
+
+// ---- main loop ----
+async function trainLoop() {
+  if (!state.running) return;
+  const c = cfg();
+  const lossFn = makeLossFn(state.model, c);
+  for (let s=0; s<c.spf; s++) {
+    state.opt.minimize(lossFn, false);
+    applyWeightDecay(c);
+    state.step++;
+  }
+  // evaluate
+  const tr = evalSplit(state.data.train, c);
+  const va = evalSplit(state.data.val, c);
+  const stepLog = Math.max(1,state.step);
+  lossChart.data.labels.push(stepLog);
+  lossChart.data.datasets[0].data.push(Math.max(tr.loss,1e-6));
+  lossChart.data.datasets[1].data.push(Math.max(va.loss,1e-6));
+  lossChart.data.datasets[2].data.push(tr.acc);
+  lossChart.data.datasets[3].data.push(va.acc);
+  // throttle chart updates
+  if (state.step % Math.max(1,Math.floor(20/c.spf)) === 0) lossChart.update('none');
+
+  $('step').textContent = state.step;
+  $('tl').textContent = tr.loss.toFixed(3);
+  $('tacc').textContent = (tr.acc*100).toFixed(1)+'%';
+  $('vacc').textContent = (va.acc*100).toFixed(1)+'%';
+  const ph = phaseLabel(tr.acc, va.acc);
+  const phEl = $('phase');
+  phEl.textContent = ph.label;
+  phEl.className = 'phase ' + ph.cls;
+
+  if (state.step % 30 === 0) drawEmbedding(c);
+
+  // stop at big step count
+  if (state.step >= 20000) { state.running=false; $('start').textContent='▶ Start Training'; return; }
+
+  state.rafId = requestAnimationFrame(trainLoop);
+}
+
+function reset() {
+  state.running=false;
+  if (state.rafId) cancelAnimationFrame(state.rafId);
+  if (state.model) { try { state.model.dispose(); } catch(e){} state.model=null; }
+  if (state.data) {
+    try { state.data.train.a.dispose(); state.data.train.b.dispose(); state.data.train.y.dispose(); state.data.val.a.dispose(); state.data.val.b.dispose(); state.data.val.y.dispose(); } catch(e){}
+    state.data=null;
+  }
+  state.step=0;
+  initLossChart();
+  const c = cfg();
+  state.data = buildData(c);
+  state.model = buildModel(c);
+  state.opt = tf.train.adam(c.lr, 0.9, 0.98, 1e-8);
+  drawEmbedding(c);
+  $('step').textContent='0';
+  $('tl').textContent='—'; $('tacc').textContent='—'; $('vacc').textContent='—';
+  $('phase').textContent='idle'; $('phase').className='phase';
+}
+
+$('start').addEventListener('click', () => {
+  if (!state.model) reset();
+  state.running = !state.running;
+  $('start').textContent = state.running ? '⏸ Pause' : '▶ Resume';
+  if (state.running) trainLoop();
+});
+$('reset').addEventListener('click', () => {
+  reset(); $('start').textContent='▶ Start Training';
+});
+
+// boot
+window.addEventListener('load', () => { reset(); });
+</script>
+</body>
+</html>
